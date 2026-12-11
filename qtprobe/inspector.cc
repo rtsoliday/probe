@@ -127,7 +127,7 @@ protected:
 QString infoText(const Snapshot& s) {
   QString result = s.name + '\n'; const auto fields = s.information();
   for (auto it = fields.cbegin(); it != fields.cend(); ++it) result += it.key() + ": " + it.value() + '\n';
-  return result + "Value: " + s.valueText() + '\n';
+  return result + "Value: " + s.copyText() + '\n';
 }
 QString alarmText(const Snapshot& s) {
   const QStringList names{"No alarm", "Minor alarm", "Major alarm", "Invalid alarm", "Undefined alarm"};
@@ -349,10 +349,13 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
   value = elided("value"); value->setText("—");
   scaleFont(value, 2.1, true, true); value->minimumScale = 1.1; value->setContextMenuPolicy(Qt::CustomContextMenu);
   connect(value, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+    // Keep the same observation while the menu runs its nested event loop.
+    const auto shown = frozen ? *frozen : channel_->snapshot;
+    const auto display = displayedFormat;
     QMenu menu(this); auto* copyValue = menu.addAction("Copy value"); auto* copyShown = menu.addAction("Copy displayed text");
     auto* picked = menu.exec(value->mapToGlobal(pos));
-    if (picked == copyValue) QApplication::clipboard()->setText(channel_->snapshot.exactText());
-    else if (picked == copyShown) QApplication::clipboard()->setText(channel_->snapshot.valueText(format->currentText()));
+    if (picked == copyValue) QApplication::clipboard()->setText(shown.copyText());
+    else if (picked == copyShown) QApplication::clipboard()->setText(shown.valueText(display));
   });
   readback->addWidget(value); units = label({}, "muted", 1.15); units->setObjectName("valueUnits"); readback->addWidget(units, 0, Qt::AlignVCenter); readback->addStretch(1);
   format = new QComboBox; format->setObjectName("format"); format->setAccessibleName("Value display format"); format->setToolTip("Value display format");
@@ -365,6 +368,9 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
   auto* writeRow = new QHBoxLayout; writeRow->setSpacing(6);
   enumChoice = new QComboBox; enumChoice->setObjectName("enumChoice"); enumChoice->setAccessibleName("Enum state"); enumChoice->hide();
   input = new QLineEdit; input->setObjectName("writeValue"); input->setAccessibleName("Proposed PV value"); input->setPlaceholderText("New value");
+  // QLineEdit otherwise silently shortens pasted text and Readback to 32767
+  // characters. A full array can easily exceed that when encoded as JSON.
+  input->setMaxLength(std::numeric_limits<int>::max());
   useReadback = button("Readback", "useReadbackButton"); useReadback->setProperty("role", "quiet");
   undo = button("Undo", "undoWriteButton"); undo->setProperty("role", "quiet"); undo->setEnabled(false); undo->setToolTip("No write to undo yet");
   put = button("Write", "writeButton", true); put->setEnabled(false); put->setToolTip("Send the value (Enter)");
@@ -374,16 +380,26 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
   connect(input, &QLineEdit::returnPressed, this, [this] { if (put->isEnabled()) requestWrite(input->text()); });
   connect(undo, &QPushButton::clicked, this, [this] { requestUndo(); });
   connect(input, &QLineEdit::textEdited, this, [this] { lastWriteMessage.clear(); refreshWriteControls(); });
-  connect(input, &QLineEdit::textChanged, this, [this] { enteredAsText = channel_->snapshot.longString; });
+  connect(input, &QLineEdit::textChanged, this, [this] {
+    // An index or byte-array edit refers to what the operator can see.
+    enteredFormat.emplace(frozen ? *frozen : channel_->snapshot);
+  });
   connect(enumChoice, QOverload<int>::of(&QComboBox::activated), this, [this](int i) {
     // Stage text that selects this state even when labels read as indices.
     const auto text = enumWriteText(lastChoices, i);
     if (text.isEmpty()) { lastWriteMessage = "This state cannot be entered: its label repeats and its index is another state's label."; lastWriteOK = false; }
-    else { input->setText(text); lastWriteMessage.clear(); }
+    else {
+      stageEdit(text); lastWriteMessage.clear();
+      // While paused the menu can show an old list. Only an unambiguous
+      // label still present in the new list can follow a reordering.
+      if (lastChoices != enteredFormat->choices &&
+          (lastChoices.value(i) != text || lastChoices.count(text) != 1 || enteredFormat->choices.count(text) != 1))
+        enteredFormat->choices = lastChoices;
+    }
     refreshWriteControls();
   });
   connect(useReadback, &QPushButton::clicked, this, [this] {
-    input->setText(channel_->snapshot.editText());
+    stageEdit(channel_->snapshot.editText());
     lastWriteMessage.clear(); input->setFocus(); input->selectAll(); refreshWriteControls();
   });
   // Section toggles on the left, channel commands on the right.
@@ -415,8 +431,9 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
   connect(freeze, &QToolButton::toggled, this, [this](bool b) {
     // Populate the hidden sections once so opening a section while paused
     // shows the same held snapshot, then stop scheduling visual work.
-    if (b) refresh();
-    frozen = b; paused->setVisible(b); render->stop(); if (!b) { invalidate(); refresh(false); }
+    if (b) { refresh(); frozen = channel_->snapshot; }
+    else frozen.reset();
+    paused->setVisible(b); render->stop(); if (!b) { invalidate(); refresh(false); }
   });
   layout->addLayout(bar);
   struct Panel { QVBoxLayout* content; QHBoxLayout* header; };
@@ -446,7 +463,7 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
     auto* b = button(sign < 0 ? "−" : "+", sign < 0 ? "stepDownButton" : "stepUpButton"); b->setToolTip(sign < 0 ? "Stage the value minus one step" : "Stage the value plus one step");
     connect(b, &QPushButton::clicked, this, [this, sign] {
       bool ok; double n = input->text().toDouble(&ok); if (!ok) n = channel_->snapshot.number;
-      if (std::isfinite(n)) { input->setText(QString::number(n + sign * step->value(), 'g', 17)); lastWriteMessage.clear(); refreshWriteControls(); }
+      if (std::isfinite(n)) { stageEdit(QString::number(n + sign * step->value(), 'g', 17)); lastWriteMessage.clear(); refreshWriteControls(); }
     });
     if (sign < 0) { sliderRow->addWidget(b); sliderRow->addWidget(slider, 1); } else sliderRow->addWidget(b);
   }
@@ -460,7 +477,7 @@ Inspector::Inspector(Address address, Options options, QWidget* parent) : QWidge
   auto infoPanel = section(2, "infoSection", "INFORMATION", 3);
   filter = new QLineEdit; filter->setObjectName("metadataFilter"); filter->setPlaceholderText("Find a field or value…"); filter->setClearButtonEnabled(true); filter->setAccessibleName("Filter PV information"); infoPanel.header->addWidget(filter, 1);
   auto* copyInfo = tool("", Symbol::Copy, "copyInfoButton"); copyInfo->setProperty("role", "quiet"); copyInfo->setToolTip("Copy all information"); copyInfo->setAccessibleName("Copy all information"); infoPanel.header->addWidget(copyInfo);
-  connect(copyInfo, &QToolButton::clicked, this, [this] { QApplication::clipboard()->setText(infoText(channel_->snapshot)); });
+  connect(copyInfo, &QToolButton::clicked, this, [this] { QApplication::clipboard()->setText(infoText(frozen ? *frozen : channel_->snapshot)); });
   info = new DataTable({"Field", "Value"}, 9); info->setObjectName("information"); info->setColumnWidth(0, 180); infoPanel.content->addWidget(info, 1);
   auto arrayPanel = section(3, "arraySection", "ARRAY", 3);
   arrayNotice = wrappingLabel({}, "muted", 0.86); arrayPanel.content->addWidget(arrayNotice);
@@ -524,12 +541,26 @@ void Inspector::releaseViews(int sections) {
   if ((sections & StructureSection) && structure && !structure->empty()) { structure->release(); released = true; }
   if (released) dirty = true;
 }
+Inspector::WriteFormat::WriteFormat(const Snapshot& s)
+    : type(s.type), choices(s.choices), capacity(s.capacity), array(s.array), bytes(s.bytes), longString(s.longString) {}
+bool Inspector::WriteFormat::matches(const Snapshot& s) const {
+  // Only CA advertises a capacity. PVA's receive buffer can grow with the data.
+  return type == s.type && choices == s.choices && array == s.array && bytes == s.bytes &&
+      longString == s.longString && (s.provider != "ca" || capacity == s.capacity);
+}
+void Inspector::stageEdit(const QString& text) {
+  input->setText(text);
+  // Readback and staging controls use the live PV, including when paused.
+  // Setting the same text again does not emit textChanged.
+  enteredFormat.emplace(channel_->snapshot);
+}
 void Inspector::requestWrite(const QString& text) {
   const auto& s = channel_->snapshot;
-  // A byte array reads the editor as text or as a JSON array depending on its
-  // contents; refuse if they switched since the value was entered.
-  if (s.bytes && text == input->text() && enteredAsText != s.longString) {
-    lastWriteMessage = "The PV switched between text and byte values after you entered this; check it and enter the value again."; lastWriteOK = false;
+  if (enteredFormat && text == input->text() && !enteredFormat->matches(s)) {
+    lastWriteMessage = s.bytes && enteredFormat->longString != s.longString ?
+        "The PV switched between text and byte values after you entered this; check it and enter the value again." :
+        "The PV's type, states or array format changed after you entered this; check it and enter the value again.";
+    lastWriteOK = false;
     logWrite({QDateTime::currentDateTime(), s.provider + "://" + s.name, s.hasValue ? s.editText() : QString(), text, lastWriteMessage, false});
     if (logged) logged();
     refreshWriteControls(); return;
@@ -555,14 +586,11 @@ bool Inspector::beginWrite(const QStringList& sent, const QString& after, bool a
   const auto& s = channel_->snapshot;
   auto current = s.hasValue ? s.editText() : QString();
   if (ask && confirm) {
-    const auto shown = s;
+    const WriteFormat shown(s);
     if (!confirm(QString("Write %1 to %2?\nCurrent value: %3").arg(sentText(s, sent, after), s.name, s.hasValue ? sentText(s, s.values, current) : preview(current)))) return false;
     // A modal question runs the event loop. Never reinterpret the approved
     // edit using a different type, enum list or byte/text mode afterwards.
-    if (s.type != shown.type || s.choices != shown.choices || s.array != shown.array ||
-        s.bytes != shown.bytes || s.longString != shown.longString ||
-        // CA's advertised capacity bounds the edit; PVA's received buffer capacity does not.
-        (s.provider == "ca" && s.capacity != shown.capacity)) {
+    if (!shown.matches(s)) {
       lastWriteMessage = "The PV's type, states or array format changed during confirmation; check it and enter the value again.";
       lastWriteOK = false;
       logWrite({QDateTime::currentDateTime(), s.provider + "://" + s.name, s.hasValue ? s.editText() : QString(), after, lastWriteMessage, false});
@@ -635,7 +663,7 @@ void Inspector::checkLayout() {
 void Inspector::stagePosition(int pos) {
   if (high->value() <= low->value()) return;
   const auto n = low->value() + (high->value() - low->value()) * pos / 10000;
-  input->setText(QString::number(channel_->snapshot.precision == 0 ? std::round(n) : n, 'g', 17));
+  stageEdit(QString::number(channel_->snapshot.precision == 0 ? std::round(n) : n, 'g', 17));
   lastWriteMessage.clear(); refreshWriteControls(); QSignalBlocker bs(slider), bd(dial); slider->setValue(pos); dial->setValue(pos);
 }
 void Inspector::refreshWriteControls() {
@@ -646,6 +674,11 @@ void Inspector::refreshWriteControls() {
   const bool writable = !channel_->readOnly() && s.connected && s.writable && s.hasValue;
   const bool ready = writable && !channel_->writePending() && !channel_->writeUncertain();
   put->setEnabled(ready); input->setEnabled(writable); enumChoice->setEnabled(writable);
+  // Beyond 2^53 numeric controls would round; CA also serves 64-bit integers as doubles.
+  const bool exactAdjust = !((s.type == "long" || s.type == "ulong" || (s.provider == "ca" && s.floating())) && std::abs(s.number) > 9007199254740991.0);
+  numericControls->setEnabled(ready && s.numeric && !s.array && s.choices.isEmpty() && exactAdjust &&
+                              (!frozen || WriteFormat(*frozen).matches(s)));
+  numericControls->setToolTip(exactAdjust ? QString() : "Use the exact value editor for 64-bit integers outside the precise range of numeric controls.");
   // A PV that came back with another type or state list (an IOC reboot) cannot take the saved elements.
   const bool undoFits = !hasUndo || !s.hasValue || undoCompatible(s);
   undo->setEnabled(ready && hasUndo && undoFits);
@@ -688,7 +721,8 @@ void Inspector::refreshWriteControls() {
 void Inspector::refresh(bool allSections) {
   refreshWriteControls(); if (frozen) return; dirty = false; render->stop();
   const auto& s = channel_->snapshot;
-  const auto text = s.valueText(format->currentText());
+  displayedFormat = format->currentText();
+  const auto text = s.valueText(displayedFormat);
   const auto exact = s.exactText();
   value->setText(text.size() > 200 ? text.left(200) + "…" : text); value->setToolTip(exact.size() > 2000 ? exact.left(2000) + "…" : exact);
   units->setText(s.units); units->setVisible(!s.units.isEmpty());
@@ -727,10 +761,6 @@ void Inspector::refresh(bool allSections) {
   trendPlot->warningLines.clear(); trendPlot->alarmLines.clear();
   if (numeric && s.lowLimitsSet()) { trendPlot->warningLines << s.warningLow; trendPlot->alarmLines << s.alarmLow; }
   if (numeric && s.highLimitsSet()) { trendPlot->warningLines << s.warningHigh; trendPlot->alarmLines << s.alarmHigh; }
-  // Beyond 2^53 numeric controls would round; CA also serves 64-bit integers as doubles.
-  const bool exactAdjust = !((s.type == "long" || s.type == "ulong" || (s.provider == "ca" && s.floating())) && std::abs(s.number) > 9007199254740991.0);
-  numericControls->setEnabled(put->isEnabled() && numeric && exactAdjust);
-  numericControls->setToolTip(exactAdjust ? QString() : "Use the exact value editor for 64-bit integers outside the precise range of numeric controls.");
   available = InfoSection | HistorySection | RecordSection | (s.array ? ArraySection : TrendSection) | (s.structure ? StructureSection : 0) |
       (!channel_->readOnly() && writableSeen && numeric ? AdjustSection : 0);
   applySections();
@@ -779,7 +809,7 @@ void Inspector::refresh(bool allSections) {
   }
   if (allSections || shown & TrendSection) {
     QVector<double> numbers; numbers.reserve(int(samples.size()));
-    for (const auto& sample : samples) numbers << sample.number;
+    for (const auto& sample : samples) numbers << sample.trendNumber(!s.choices.isEmpty());
     trendPlot->values = numbers; trendPlot->levels = s.choices;
     trendStats->setText(s.choices.isEmpty() ? channel_->history.statistics() : channel_->history.stateStatistics(s.choices, QDateTime::currentMSecsSinceEpoch()));
     trendPlot->update();

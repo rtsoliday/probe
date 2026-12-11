@@ -71,15 +71,20 @@ class Ca final : public Connection {
     }
     // ca_host_name() points into a cache that CA's resolver thread rewrites; this copies under its lock.
     char host[256]; ca_get_host_name(a.chid, host, sizeof host);
-    s.error.clear(); s.hasValue = false; s.host = QString::fromLocal8Bit(host);
+    // A reconnect can replace the record. Keep only identity, connection
+    // state and the independently monitored companions (they can arrive first).
+    Snapshot fresh;
+    fresh.name = s.name; fresh.provider = s.provider; fresh.host = QString::fromLocal8Bit(host);
+    fresh.connected = true; fresh.readable = s.readable; fresh.writable = s.writable;
+    fresh.sequence = s.sequence; fresh.processable = s.processable;
+    for (const auto* field : {"DESC", "RTYP"})
+      if (s.fields.contains(field)) fresh.fields[field] = s.fields.value(field);
+    fresh.description = fresh.fields.value("DESC");
+    s = std::move(fresh);
     const auto native = ca_field_type(a.chid);
     s.type = dbf_type_to_text(native); s.capacity = ca_element_count(a.chid);
     s.array = s.capacity > 1; s.numeric = native != DBF_STRING;
     s.bytes = native == DBF_CHAR && s.array;
-    // DESC/RTYP belong to the companion channels, which clear them when they
-    // disconnect; their values may arrive before this callback, so keep them.
-    s.metadataReady = false; s.choices.clear();
-    for (auto it = s.fields.begin(); it != s.fields.end();) it = it.key() == "DESC" || it.key() == "RTYP" ? std::next(it) : s.fields.erase(it);
     // The PV may return with another native type (a changed record); the
     // server would convert values to the old request type, so resubscribe.
     const long valueType = dbf_type_to_DBR_TIME(native), metaType = native == DBF_STRING ? -1 : native == DBF_ENUM ? DBR_CTRL_ENUM : DBR_CTRL_DOUBLE;
@@ -178,7 +183,10 @@ class Ca final : public Connection {
     auto e = static_cast<Extra*>(ca_puser(a.chid));
     if (a.op != CA_OP_CONN_UP) {
       // A value from an earlier connection may be stale (the record may have changed).
-      if (!e->owner->closing && e->owner->s.fields.remove(e->field)) e->owner->markDirty();
+      if (!e->owner->closing && e->owner->s.fields.remove(e->field)) {
+        if (e->field == "DESC") e->owner->s.description.clear();
+        e->owner->markDirty();
+      }
       return;
     }
     if (e->monitor) return;

@@ -131,7 +131,7 @@ public:
     updateAge(QDateTime::currentMSecsSinceEpoch());
     trend->values.clear(); trend->levels = s.choices; const auto& history = channel->history.samples;
     const auto first = history.size() > 120 ? history.size() - 120 : 0;
-    for (size_t i = first; i < history.size(); ++i) trend->values.append(history[i].connected ? history[i].number : std::numeric_limits<double>::quiet_NaN());
+    for (size_t i = first; i < history.size(); ++i) trend->values.append(history[i].trendNumber(!s.choices.isEmpty()));
     trend->update();
   }
 protected:
@@ -193,7 +193,11 @@ Comparison::Comparison(QWidget* parent) : QWidget(parent) {
   connect(filter, &QLineEdit::textChanged, this, [this] { refresh(); });
   // Ages advance without monitor updates, so they tick only while shown.
   ageTimer = new QTimer(this); ageTimer->setObjectName("comparisonAgeTimer"); ageTimer->setInterval(1000);
-  connect(ageTimer, &QTimer::timeout, this, [this] { updateAges(); if (sortKey == Age) sortRows(false); });
+  connect(ageTimer, &QTimer::timeout, this, [this] {
+    updateAges();
+    // A monitor burst can end inside the one-second sort throttle.
+    if (sortKey == Age || sortPending) sortRows(false);
+  });
   updateHeader(); refresh();
 }
 void Comparison::add(Channel* channel, std::function<void()> inspect, std::function<void()> close) {
@@ -290,8 +294,8 @@ QString Comparison::copyText(CopyFormat format) const {
   for (auto* channel : selection()) {
     const auto& s = channel->snapshot;
     if (format == Names) lines << portableName(s.provider, s.name);
-    else if (format == Text) lines << QStringList{portableName(s.provider, s.name), s.exactText(), s.units, stateText(s), s.timestamp()}.join('\t');
-    else lines << QStringList{csvCell(s.provider + "://" + s.name), s.provider, csvCell(s.exactText()), csvCell(s.units), csvCell(stateText(s)),
+    else if (format == Text) lines << QStringList{portableName(s.provider, s.name), s.copyText(), s.units, stateText(s), s.timestamp()}.join('\t');
+    else lines << QStringList{csvCell(s.provider + "://" + s.name), s.provider, csvCell(s.copyText()), csvCell(s.units), csvCell(stateText(s)),
         QString::number(s.severity), s.timestamp(), channel->lastUpdateMs ? QString::number((now - channel->lastUpdateMs) / 1000.0, 'f', 1) : QString()}.join(',');
   }
   return lines.join('\n') + (lines.size() > (format == Csv ? 1 : 0) ? "\n" : "");
@@ -336,7 +340,9 @@ void Comparison::updateHeader() {
 }
 void Comparison::sortRows(bool force) {
   // Live columns re-sort at most once a second so rows do not jitter.
-  if (!force && (sortKey == Added || sortKey == Name || (lastSort.isValid() && lastSort.elapsed() < 1000))) return;
+  if (!force && (sortKey == Added || sortKey == Name)) return;
+  sortPending = !force && lastSort.isValid() && lastSort.elapsed() < 1000;
+  if (sortPending) return;
   lastSort.start();
   auto sorted = rows;
   if (sortKey != Added) {
@@ -347,7 +353,17 @@ void Comparison::sortRows(bool force) {
       case Value: {
         const bool xn = x.hasValue && x.numeric && !x.array && std::isfinite(x.number), yn = y.hasValue && y.numeric && !y.array && std::isfinite(y.number);
         if (xn != yn) return xn;
-        if (xn) return x.number < y.number;
+        if (xn) {
+          if (x.number != y.number || std::abs(x.number) < 9007199254740992.0) return x.number < y.number;
+          // Adjacent 64-bit integers can share a double. Compare their exact
+          // decimal magnitudes, expanding a floating-point peer to match.
+          auto magnitude = [](const Snapshot& s) {
+            if (s.floating()) return QString::number(std::abs(s.number), 'f', 0);
+            return s.values.value(0).mid(s.number < 0 ? 1 : 0);
+          };
+          const int order = naturalCompare(magnitude(x), magnitude(y));
+          return x.number < 0 ? order > 0 : order < 0;
+        }
         return naturalCompare(x.exactText(), y.exactText()) < 0;
       }
       case State: return stateRank(x) < stateRank(y);

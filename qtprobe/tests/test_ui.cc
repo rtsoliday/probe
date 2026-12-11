@@ -325,6 +325,21 @@ private slots:
     auto* ages = window.findChild<QTimer*>("comparisonAgeTimer"); QVERIFY(!ages->isActive());
     window.findChild<QAction*>("allPvsAction")->trigger(); QVERIFY(ages->isActive()); window.hide(); QVERIFY(!ages->isActive());
   }
+  void liveValueSortCatchesTheFinalUpdate() {
+    Options options; options.connectOnOpen = false; Window window(options); window.show();
+    QVERIFY(window.addPvs({"pva://T:first", "pva://T:second"}));
+    auto* table = findWidget<Comparison>(&window, "comparison");
+    auto set = [&](int i, const QString& value) {
+      auto* c = inspectorAt(window, i)->channel(); auto s = c->snapshot;
+      s.type = "ulong"; s.connected = s.readable = s.hasValue = s.numeric = true;
+      s.number = value.toDouble(); s.values = QStringList{value}; ++s.sequence; c->update(s);
+    };
+    set(0, "9007199254740993"); set(1, "9007199254740992");
+    QTest::keyClick(table, Qt::Key_A, Qt::ControlModifier); table->sortBy(Comparison::Value);
+    QCOMPARE(table->selection().front(), inspectorAt(window, 1)->channel());
+    set(0, "1"); // No later monitor event to trigger another sort after the throttle expires.
+    QTRY_COMPARE(table->selection().front(), inspectorAt(window, 0)->channel());
+  }
   void hiddenInspectorsReleaseViewData() {
     QSettings().setValue("sections", int(TrendSection | HistorySection));
     Options options; options.connectOnOpen = false; Window window(options); window.show();
@@ -358,13 +373,16 @@ private slots:
     QSettings().setValue("sections", int(TrendSection));
     Options options; options.connectOnOpen = false; Window window(options); window.show();
     window.addPv("ca://E:mode"); window.addPv("ca://E:value"); auto* mode = inspectorAt(window, 0);
+    publishDemo(mode, 0, 1);
     auto s = mode->channel()->snapshot; s.connected = s.readable = s.hasValue = s.numeric = true; s.type = "DBF_ENUM"; s.choices = QStringList{"Off", "On"};
-    for (int i = 0; i < 6; ++i) { s.number = i % 2; s.values = QStringList{QString::number(i % 2)}; s.sequence = i + 1; mode->channel()->update(s); }
+    for (int i = 0; i < 6; ++i) { s.number = i % 2; s.values = QStringList{QString::number(i % 2)}; s.sequence = i + 2; mode->channel()->update(s); }
     window.findChild<QTabBar*>("pvTabs")->setCurrentIndex(0); mode->refresh();
     auto* trend = findWidget<Plot>(mode, "trendPlot"); QCOMPARE(trend->levels, s.choices);
     QVERIFY(mode->findChild<QLabel*>("trendStatistics")->text().contains("5 changes"));
     QVERIFY(!mode->findChild<QLabel*>("trendStatistics")->text().contains("Mean"));
     QVERIFY(mode->findChild<QWidget*>("rangeGauge")->isHidden()); QVERIFY(trend->warningLines.isEmpty());
+    // Values from before a type change must not be drawn as enum indices.
+    QVERIFY(!trend->values.isEmpty()); QVERIFY(std::isnan(trend->values.front()));
     window.findChild<QToolButton*>("allPvsTab")->click();
     QTRY_COMPARE(findWidget<Plot>(window.findChildren<QFrame*>("pvRow").front(), "rowTrend")->levels, s.choices);
     // Ordinary numbers keep a continuous plot and numeric statistics.
@@ -398,6 +416,60 @@ private slots:
     QMouseEvent move(QEvent::MouseMove, where + QPoint(40, 0), tabs->mapToGlobal(where + QPoint(40, 0)), Qt::NoButton, Qt::MiddleButton, Qt::NoModifier); QApplication::sendEvent(tabs, &move);
     QCOMPARE(window.inspectors()->count(), 1);
   }
+  void copyHoldsTheDisplayedArray() {
+    Options options; options.connectOnOpen = false; Inspector inspector(Address::parse("R:copy"), options); inspector.show();
+    auto s = inspector.channel()->snapshot; s.connected = s.readable = s.hasValue = s.numeric = s.array = true;
+    s.type = "DBF_DOUBLE"; s.precision = 2; s.count = s.capacity = 16; s.sequence = 1;
+    for (int i = 0; i < 16; ++i) s.values << QString::number(i + 0.125);
+    inspector.channel()->update(s); inspector.findChild<QToolButton*>("pauseDisplay")->setChecked(true);
+    const auto exact = s.editText(), shown = s.valueText();
+    s.values[0] = "99"; ++s.sequence; inspector.channel()->update(s);
+    auto* label = inspector.findChild<QLabel*>("value");
+    for (int action : {0, 1}) {
+      QApplication::clipboard()->clear();
+      QTimer::singleShot(0, &inspector, [action] {
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+          menu->setActiveAction(menu->actions().at(action)); QTest::keyClick(menu, Qt::Key_Return);
+        }
+      });
+      emit label->customContextMenuRequested(QPoint(1, 1));
+      QCOMPARE(QApplication::clipboard()->text(), action ? shown : exact);
+    }
+    inspector.findChild<QToolButton*>("copyInfoButton")->click();
+    QVERIFY(QApplication::clipboard()->text().contains(exact));
+  }
+  void readbackPreservesLongEdits() {
+    Options options; options.connectOnOpen = false; Inspector inspector(Address::parse("R:long"), options);
+    auto* input = inspector.findChild<QLineEdit*>("writeValue");
+    auto* readback = inspector.findChild<QPushButton*>("useReadbackButton");
+    auto s = inspector.channel()->snapshot; s.connected = s.readable = s.writable = s.hasValue = s.array = s.bytes = true;
+    s.type = "DBF_CHAR"; s.count = s.capacity = 40001; s.sequence = 1;
+    for (int i = 0; i < 40000; ++i) s.values << "97";
+    s.values << "0"; inspector.channel()->update(s);
+    QVERIFY(readback->isEnabled()); readback->click();
+    QCOMPARE(input->text().size(), 40000);
+    QString error; QCOMPARE(parseWrite(inspector.channel()->snapshot, input->text(), &error), s.values);
+    s.type = "DBF_DOUBLE"; s.bytes = false; s.values = s.values.mid(0, 9000); s.count = 9000;
+    ++s.sequence; inspector.channel()->update(s); readback->click();
+    QCOMPARE(parseWrite(inspector.channel()->snapshot, input->text(), &error), s.values);
+  }
+  void editsCannotChangeMeaningBeforeWrite() {
+    Options options; options.connectOnOpen = false; Inspector inspector(Address::parse("E:edit"), options);
+    auto* input = inspector.findChild<QLineEdit*>("writeValue");
+    auto* write = inspector.findChild<QPushButton*>("writeButton");
+    auto s = inspector.channel()->snapshot; s.connected = s.readable = s.writable = s.hasValue = s.numeric = true;
+    s.type = "DBF_ENUM"; s.choices = QStringList{"Off", "On", "Standby"}; s.values = QStringList{"1"}; s.number = 1;
+    s.sequence = 1; inspector.channel()->update(s); inspector.refresh();
+    int questions = 0; inspector.confirm = [&](const QString&) { ++questions; return false; };
+    input->setText("1");
+    s.choices.swapItemsAt(1, 2); inspector.channel()->update(s); write->click();
+    QCOMPARE(questions, 0); QVERIFY(inspector.findChild<QLabel*>("writeStatus")->text().contains("changed"));
+    // Restaging the very same text binds it to the current state list.
+    input->clear(); input->setText("1"); write->click(); QCOMPARE(questions, 1);
+    s.type = "DBF_LONG"; s.choices.clear(); inspector.channel()->update(s); write->click();
+    QCOMPARE(questions, 1);
+    inspector.findChild<QPushButton*>("useReadbackButton")->click(); write->click(); QCOMPARE(questions, 2);
+  }
   void pausedEnumMenuStagesTheShownState() {
     // Paused, the menu keeps the old state list; picking a state still stages that state after the list changed.
     Options options; options.connectOnOpen = false; Inspector inspector(Address::parse("E:paused"), options); inspector.show();
@@ -405,8 +477,19 @@ private slots:
     s.choices = QStringList{"Off", "On", "Standby"}; s.values = QStringList{"0"}; s.number = 0; s.count = 1; s.sequence = 1; inspector.channel()->update(s); inspector.refresh();
     inspector.findChild<QToolButton*>("pauseDisplay")->setChecked(true);
     s.choices = QStringList{"Standby", "Off", "On"}; ++s.sequence; inspector.channel()->update(s); inspector.refresh();
+    auto* input = inspector.findChild<QLineEdit*>("writeValue"); auto* write = inspector.findChild<QPushButton*>("writeButton");
+    QString question; inspector.confirm = [&](const QString& text) { question = text; return false; };
+    input->setText("2"); write->click(); QVERIFY(question.isEmpty()); // The displayed index is stale.
     emit inspector.findChild<QComboBox*>("enumChoice")->activated(2);  // "Standby" in the menu shown
-    QString error; QCOMPARE(parseWrite(inspector.channel()->snapshot, inspector.findChild<QLineEdit*>("writeValue")->text(), &error), QStringList{"0"});
+    QString error; QCOMPARE(parseWrite(inspector.channel()->snapshot, input->text(), &error), QStringList{"0"});
+    write->click(); QVERIFY(question.contains("state 0 “Standby”"));
+    // A missing numeric label must not fall back to a different state's index.
+    inspector.findChild<QToolButton*>("pauseDisplay")->setChecked(false);
+    s.choices = QStringList{"Off", "On", "1"}; inspector.channel()->update(s);
+    inspector.findChild<QToolButton*>("pauseDisplay")->setChecked(true);
+    s.choices = QStringList{"Off", "On", "Standby"}; inspector.channel()->update(s);
+    question.clear(); emit inspector.findChild<QComboBox*>("enumChoice")->activated(2);
+    write->click(); QVERIFY(question.isEmpty());
   }
   void enumTrendOutsideTheStatesStaysFast() {
     // An unknown mbbi state (65535) used to add one axis row per integer up to it.

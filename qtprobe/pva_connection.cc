@@ -146,6 +146,13 @@ FieldNode tree(const pvd::PVField* field, const QString& name, int& budget, Text
 double number(const pvd::PVStructure& data, const char* path, double fallback = 0) {
   auto v = data.getSubField<pvd::PVScalar>(path); return v ? v->getAs<double>() : fallback;
 }
+int integer(const pvd::PVStructure& data, const char* path, int fallback = 0) {
+  // A custom structure may reuse a standard metadata name with a different
+  // scalar type. Never narrow a NaN or an out-of-range value to an integer.
+  const double n = number(data, path, fallback);
+  return std::isfinite(n) && n >= std::numeric_limits<int>::min() && n <= std::numeric_limits<int>::max()
+      ? int(n) : fallback;
+}
 QString text(const pvd::PVStructure& data, const char* path, TextBudget& textBudget) {
   auto v = data.getSubField<pvd::PVScalar>(path); return v ? scalarText(*v, textBudget) : QString();
 }
@@ -155,11 +162,11 @@ Snapshot extract(const pvd::PVStructure& data, int limit) {
   s.connected = s.readable = s.metadataReady = true;
   s.structureId = textBudget.copy(data.getStructure()->getID());
   s.units = text(data, "display.units", textBudget); s.description = text(data, "display.description", textBudget);
-  s.precision = int(number(data, "display.precision", -1));
-  s.severity = int(number(data, "alarm.severity")); s.status = int(number(data, "alarm.status"));
+  s.precision = integer(data, "display.precision", -1);
+  s.severity = integer(data, "alarm.severity"); s.status = integer(data, "alarm.status");
   s.alarmMessage = text(data, "alarm.message", textBudget);
-  s.seconds = qint64(number(data, "timeStamp.secondsPastEpoch"));
-  s.nanoseconds = int(number(data, "timeStamp.nanoseconds"));
+  s.seconds = text(data, "timeStamp.secondsPastEpoch", textBudget).toLongLong();
+  s.nanoseconds = integer(data, "timeStamp.nanoseconds");
   s.displayLow = number(data, "display.limitLow"); s.displayHigh = number(data, "display.limitHigh");
   s.controlLow = number(data, "control.limitLow"); s.controlHigh = number(data, "control.limitHigh");
   const double none = std::numeric_limits<double>::quiet_NaN();
@@ -383,7 +390,9 @@ public:
       if (e.epoch && e.epoch != epoch) continue;
       switch (e.kind) {
       case Event::Connected:
-        clearOperations(); s.connected = true; s.hasValue = s.writable = false; s.error.clear();
+        clearOperations();
+        // The previous structure and metadata belong to the old connection.
+        s = {}; s.name = address.name; s.provider = "pva"; s.connected = true;
         s.host = QString::fromStdString(channel->getRemoteAddress());
         monitorRequester = std::make_shared<MonitorRequester>(inbox, limit, epoch);
         monitor = channel->createMonitor(monitorRequester, pvd::CreateRequest::create()->createRequest("field()"));

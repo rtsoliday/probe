@@ -40,9 +40,9 @@ Options:
 
 `--` ends QtProbe's options: later arguments are PV names, even ones starting
 with `-` (Qt still reads its own options, such as `-style`, anywhere). Count limits must be between 1 and 1000000. Invalid arguments exit with status
-2. `--info` returns 1 if any PV is unavailable or its data/metadata times out,
-and 0 on success. GUI discovery continues after the deadline and recovers when
-an IOC returns. PVA requires an EPICS Base built with pvAccess and pvData.
+2. `--info` returns 1 if a PV is unavailable, its data or metadata times out,
+or the report cannot be written. It returns 0 on success. GUI discovery
+continues after the deadline and recovers when an IOC returns. PVA requires an EPICS Base built with pvAccess and pvData.
 The `--info` report alone goes to standard output; EPICS library diagnostics go
 to standard error. When scripts capture `--info` output, run a caRepeater
 service or make sure the `caRepeater` on `PATH` is from EPICS 7.0.4 or later:
@@ -164,9 +164,12 @@ format shows floating-point values with the PV's precision (PREC or
 `display.precision`): a value written as 24.989 with PREC 3 shows as 24.989,
 not 24.989000000000001. Integers, strings and values without a precision are
 shown exactly. Hover the value for the exact text; right-click it for **Copy
-value** (exact) or **Copy displayed text**. History, exports, copies and the
-write editor always use exact values. Fixed, Scientific, Hex and Binary format
-numbers as before; **Text** decodes a byte array as text.
+value** (exact) or **Copy displayed text**. When paused, both commands and
+**Copy all information** use the paused reading. **Copy value** and the PV
+table copy all retained array elements as JSON strings, preserving integer
+precision. Byte arrays shown as text copy as text. **Copy displayed text**
+keeps the display format and the short array preview. Choose Fixed, Scientific,
+Hex or Binary to format numbers. **Text** decodes a byte array as text.
 
 Numeric scalars with a display range show a gauge under the value: the range
 LOPR to HOPR (or `display.limitLow`/`limitHigh`), with LOW–HIGH warning bands
@@ -201,7 +204,12 @@ The write box under the readback accepts native scalar values. **Write** or
 Enter in the box sends the edit at once unless **Tools → Confirm before writing**
 is on. Enum selection and the **Adjust** section's
 slider, dial and step buttons only stage the edit; press Write to send it.
-**Readback** stages the exact current value; it is disabled for truncated
+If the PV type, enum choices, array format or CA capacity changes after you
+stage an edit, check the new definition and enter the value again. If you
+type a value while paused, QtProbe checks it against the paused format.
+A paused enum menu can still stage a unique label that exists in both state
+lists.
+**Readback** stages the exact current value. It is disabled for truncated
 arrays so an incomplete readback cannot silently replace the full array. It is
 also disabled for a string that fills the 39 bytes a plain string field is
 read with (CA DBR_STRING, or QSRV), because a longer field such as `DESC` or a

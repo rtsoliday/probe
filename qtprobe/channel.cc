@@ -39,7 +39,7 @@ void Channel::start() {
   stop();
   previous = std::move(keep);
   writeUncertain_ = false;
-  snapshot = {}; snapshot.name = address.name; snapshot.provider = address.provider;
+  lastUpdateMs = 0; snapshot = {}; snapshot.name = address.name; snapshot.provider = address.provider;
   emit changed();
   try {
     connection = address.provider == "pva" ? createPva(*this, address, maxElements_) : createCa(*this, address, maxElements_);
@@ -64,6 +64,7 @@ void Channel::stop() {
 void Channel::update(Snapshot s) {
   const bool event = (s.hasValue && s.sequence != snapshot.sequence) || s.connected != snapshot.connected || s.readable != snapshot.readable;
   if (s.hasValue) deadline.stop();
+  else lastUpdateMs = 0;
   if (s.connected) previous.reset();
   if (s.bytes) s.decodeBytes();
   if (event && s.hasValue && s.sequence != snapshot.sequence) lastUpdateMs = QDateTime::currentMSecsSinceEpoch();
@@ -84,8 +85,7 @@ void Channel::writeValues(const QStringList& values) {
   if (readOnly_ || !snapshot.connected || !snapshot.writable || !connection || writePending_ || writeUncertain_ || values.isEmpty()) {
     emit writeFinished(false, "Write unavailable: read-only, disconnected, denied, pending or uncertain completion."); return;
   }
-  // pvAccess keeps the previous type and states until the first value after a
-  // reconnect; text parsed against them could select another state.
+  // Do not send a pvAccess put before the monitor establishes the current type and states.
   if (address.provider == "pva" && !snapshot.hasValue) {
     emit writeFinished(false, "Write unavailable: waiting for the PV's first value after connecting."); return;
   }

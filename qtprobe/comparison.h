@@ -65,6 +65,7 @@ private:
   QElapsedTimer lastSort;
   int sortKey = Added;
   bool descending = false, showProvider = true, showTrend = true;
+  bool sortPending = false;
   QList<PvRow*> visibleRows() const;
   void select(PvRow*, bool);
   void clearSelection();

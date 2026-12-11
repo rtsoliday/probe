@@ -309,6 +309,20 @@ private slots:
       for (const auto& c : peers) QTRY_COMPARE(c->snapshot.number, 12.5);
     }
   }
+  void cliReportsOutputFailure() {
+#ifdef Q_OS_LINUX
+    if (!QFile::exists("/dev/full")) QSKIP("Needs /dev/full");
+    for (bool json : {false, true}) {
+      QProcess process; process.setStandardOutputFile("/dev/full");
+      QStringList args{"--info", prefix + "number"}; if (json) args.prepend("--json");
+      process.start(QCoreApplication::applicationDirPath() + "/qtprobe", args);
+      QVERIFY(process.waitForFinished(10000)); QCOMPARE(process.exitStatus(), QProcess::NormalExit);
+      QVERIFY(process.exitCode() != 0); QVERIFY(process.readAllStandardError().contains("report"));
+    }
+#else
+    QSKIP("Needs /dev/full");
+#endif
+  }
   void cliJsonAndFailure() {
     const auto exe = QCoreApplication::applicationDirPath() + "/qtprobe";
     QProcess process; auto env = QProcessEnvironment::systemEnvironment(); env.remove("DISPLAY"); env.remove("WAYLAND_DISPLAY"); process.setProcessEnvironment(env);
@@ -782,6 +796,8 @@ private slots:
     }
   }
   void typeChangeAcrossReconnect() {
+    Channel text({prefix + "retypedText", "ca"}); text.start();
+    QTRY_VERIFY_WITH_TIMEOUT(text.snapshot.hasValue && text.snapshot.units == "mA", 10000);
     // The IOC returns with another record type under the same name: CA subscribes with the new type.
     Channel c({prefix + "retype", "ca"}); c.start();
     QTRY_VERIFY_WITH_TIMEOUT(c.snapshot.hasValue, 10000); QCOMPARE(c.snapshot.values.value(0), QString("12"));
@@ -796,7 +812,12 @@ private slots:
     // PVA creates its monitor again on every connection, so it follows the new type too.
     QTRY_VERIFY_WITH_TIMEOUT(pva.snapshot.connected && pva.snapshot.type == "double", 20000); QTRY_COMPARE(pva.snapshot.values.value(0), QString("12.75"));
 #endif
+    QTRY_VERIFY_WITH_TIMEOUT(text.snapshot.connected && text.snapshot.hasValue && text.snapshot.type == "DBF_STRING", 20000);
+    const auto replaced = text.snapshot;
     stopIoc(); QVERIFY(ioc.waitForFinished(5000)); saveLog(); launch();
+    QCOMPARE(replaced.values.value(0), QString("Ready")); QVERIFY(replaced.units.isEmpty());
+    QCOMPARE(replaced.precision, -1); QCOMPARE(replaced.displayHigh, 0.0); QCOMPARE(replaced.controlHigh, 0.0);
+    QVERIFY(!replaced.highLimitsSet());
     // An inspector's Undo from before such a change is not offered for the new type.
     Options options; Inspector inspector(Address::parse(prefix + "retype"), options); inspector.show(); auto* channel = inspector.channel();
     QTRY_VERIFY_WITH_TIMEOUT(channel->snapshot.hasValue && channel->snapshot.writable && channel->snapshot.type == "DBF_LONG", 10000);

@@ -69,8 +69,10 @@ struct Snapshot {
   QString severityText() const;
   // Display text. Native rounds floating-point values to the PV precision.
   QString valueText(const QString& format = "Native") const;
-  // The value exactly as received, for copying, history and exports.
+  // Exact scalar text or a short array preview, for display and history.
   QString exactText() const;
+  // Clipboard output includes all retained array elements as JSON.
+  QString copyText() const;
   // The exact readback in the form the write editor accepts.
   QString editText() const;
   bool floating() const;
@@ -82,7 +84,7 @@ struct Snapshot {
   QMap<QString, QString> information() const;
   QJsonObject json() const;
 };
-// IOC time in ISO-8601 UTC with nanoseconds; empty for a zero time.
+// IOC time in ISO-8601 UTC with nanoseconds; empty for a zero or invalid time.
 QString epicsTimestamp(qint64 seconds, int nanoseconds);
 struct Sample {
   QString value;
@@ -91,6 +93,11 @@ struct Sample {
   double number = std::numeric_limits<double>::quiet_NaN();
   int severity = 0;
   bool connected = true;
+  // A reconnect can replace an analog PV by an enum under the same name.
+  bool enumState = false;
+  double trendNumber(bool states) const {
+    return states && !enumState ? std::numeric_limits<double>::quiet_NaN() : number;
+  }
   quint64 serial = 0;
   QString timestamp() const { return epicsTimestamp(seconds, nanoseconds); }
 };

@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <QWidget>
 #include <functional>
+#include <optional>
 class QComboBox;
 class QTabBar;
 class QLineEdit;
@@ -112,8 +113,17 @@ private:
   quint64 undoCapacity = 0, pendingCapacity = 0;
   QPoint dragStart;
   bool hasUndo = false, pendingLog = false, pendingProcess = false;
-  // Whether a byte array was shown as text when the editor's value was entered.
-  bool enteredAsText = false;
+  // Keep the interpretation of a staged edit without retaining the PV's data.
+  struct WriteFormat {
+    QString type;
+    QStringList choices;
+    quint64 capacity;
+    bool array, bytes, longString;
+    explicit WriteFormat(const Snapshot&);
+    bool matches(const Snapshot&) const;
+  };
+  std::optional<WriteFormat> enteredFormat;
+  void stageEdit(const QString&);
   QString undoUnavailable, pendingUndoProblem;
   // Asks (when confirming, with the values to send) and records the write for the log and Undo.
   bool beginWrite(const QStringList& sent, const QString& after, bool ask);
@@ -144,7 +154,9 @@ private:
   QStringList lastChoices;
   QString lastWriteMessage;
   bool lastWriteOK = true, writableSeen = true;
-  bool frozen = false, dirty = true, automaticLimits = true;
+  std::optional<Snapshot> frozen;
+  QString displayedFormat;
+  bool dirty = true, automaticLimits = true;
   int requested = 0, available = TrendSection | InfoSection | HistorySection | RecordSection, shown = 0, signature = -1;
   void stagePosition(int);
   void refreshWriteControls();

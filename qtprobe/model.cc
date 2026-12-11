@@ -21,7 +21,9 @@ Address Address::parse(QString text, QString provider) {
   return {text, provider};
 }
 QString epicsTimestamp(qint64 seconds, int nanoseconds) {
-  if (!seconds) return {};
+  // Qt converts seconds to signed milliseconds internally.
+  if (!seconds || seconds < std::numeric_limits<qint64>::min() / 1000 ||
+      seconds > std::numeric_limits<qint64>::max() / 1000 || nanoseconds < 0 || nanoseconds >= 1000000000) return {};
   // C locale: Qt 5 formats with the user's locale, whose digits need not be ASCII.
   return QLocale::c().toString(QDateTime::fromSecsSinceEpoch(seconds, QTimeZone::utc()), QStringLiteral("yyyy-MM-dd'T'HH:mm:ss")) +
       QString(".%1Z").arg(nanoseconds, 9, 10, QLatin1Char('0'));
@@ -60,6 +62,9 @@ QString Snapshot::exactText() const {
   if (!choices.isEmpty() && std::isfinite(number) && number >= 0 && number < choices.size())
     return choices[int(number)] + " (" + values.value(0) + ")";
   return values.value(0, "Structured data — see Structure");
+}
+QString Snapshot::copyText() const {
+  return hasValue && array && !longString ? editText() : exactText();
 }
 QString Snapshot::editText() const {
   if (longString) return text;
@@ -204,6 +209,7 @@ void History::append(const Snapshot& s) {
   sample.receivedMs = QDateTime::currentMSecsSinceEpoch();
   // An array's first element is not a trend of the PV, so arrays add no numeric sample.
   sample.number = s.hasValue && s.numeric && !s.array && s.connected && s.readable ? s.number : std::numeric_limits<double>::quiet_NaN();
+  sample.enumState = !s.choices.isEmpty() || s.type == "DBF_ENUM" || s.type == "enum";
   sample.severity = s.severity; sample.connected = s.connected; sample.serial = ++nextSerial_;
   const auto added = sampleBytes(sample);
   samples.push_back(std::move(sample)); bytes_ += added; historyBytes += added;
@@ -238,7 +244,10 @@ QString History::stateStatistics(const QStringList& choices, qint64 nowMs) const
   QMap<int, qint64> spent; qint64 total = 0; int changes = 0, events = 0; double previous = std::numeric_limits<double>::quiet_NaN();
   for (size_t i = 0; i < samples.size(); ++i) {
     const auto& s = samples[i];
-    if (!std::isfinite(s.number)) { previous = s.number; continue; }
+    if (!s.enumState || !std::isfinite(s.number) || s.number < std::numeric_limits<int>::min() ||
+        s.number > std::numeric_limits<int>::max() || std::trunc(s.number) != s.number) {
+      previous = std::numeric_limits<double>::quiet_NaN(); continue;
+    }
     ++events;
     if (std::isfinite(previous) && previous != s.number) ++changes;
     previous = s.number;
@@ -255,10 +264,11 @@ QString History::stateStatistics(const QStringList& choices, qint64 nowMs) const
     parts << name + ' ' + (share > 0 && share < 1 ? QString("<1%") : QString("%1%").arg(qRound(share)));
   }
   // Right after the first events there is no measurable time yet.
-  if (total <= 0) return QString("%1 events    %2 change%3").arg(events).arg(changes).arg(changes == 1 ? "" : "s");
+  const auto counts = QString("%1 event%2    %3 change%4").arg(events).arg(events == 1 ? "" : "s").arg(changes).arg(changes == 1 ? "" : "s");
+  if (total <= 0) return counts;
   const double seconds = total / 1000.0;
   const auto span = seconds < 120 ? QString("%1 s").arg(seconds, 0, 'f', seconds < 10 ? 1 : 0) : seconds < 7200 ? QString("%1 min").arg(seconds / 60, 0, 'f', 0) : QString("%1 h").arg(seconds / 3600, 0, 'f', 1);
-  return QString("%1 events    %2 change%3    Time in state over %4: %5").arg(events).arg(changes).arg(changes == 1 ? "" : "s").arg(span, parts.join(", "));
+  return counts + QString("    Time in state over %1: %2").arg(span, parts.join(", "));
 }
 QString csvCell(QString s) { s.replace('"', "\"\""); return '"' + s + '"'; }
 QVector<int> plotEnvelope(const QVector<double>& values, int pixels) {
@@ -271,7 +281,7 @@ QVector<int> plotEnvelope(const QVector<double>& values, int pixels) {
     for (int i = 0; i < size; ++i) { if (std::isfinite(values[i])) result.append(i); else gap(); }
     return result;
   }
-  result.reserve(pixels * 6);
+  result.reserve(int(std::min<qint64>(size, qint64(pixels) * 6)));
   for (int bin = 0; bin < pixels; ++bin) {
     const int begin = int(qint64(bin) * size / pixels), end = int(qint64(bin + 1) * size / pixels);
     int first = -1, last = -1, low = -1, high = -1; bool broken = false;
@@ -280,15 +290,17 @@ QVector<int> plotEnvelope(const QVector<double>& values, int pixels) {
       if (first < 0) first = low = high = i;
       last = i; if (values[i] < values[low]) low = i; if (values[i] > values[high]) high = i;
     }
-    // A gap occupying part of one pixel breaks both edges of that column.
-    // This avoids drawing a false connection across a missing observation.
-    if (broken) gap();
-    if (first >= 0) {
-      std::array<int, 4> indices{first, low, high, last}; std::sort(indices.begin(), indices.end());
-      int previous = -1;
-      for (int index : indices) if (index != previous) { result.append(index); previous = index; }
+    if (first < 0) { gap(); continue; }
+    // A gap can separate two extrema in the same column. Break the trace
+    // between the affected samples, keeping at most four points per column.
+    std::array<int, 4> indices{first, low, high, last}; std::sort(indices.begin(), indices.end());
+    int previous = begin - 1;
+    for (int index : indices) if (index != previous) {
+      if (broken && std::any_of(values.cbegin() + (previous + 1), values.cbegin() + index,
+                                [](double v) { return !std::isfinite(v); })) gap();
+      result.append(index); previous = index;
     }
-    if (broken) gap();
+    if (last + 1 < end) gap();
   }
   return result;
 }
@@ -321,7 +333,7 @@ QStringList parseWrite(const Snapshot& s, const QString& text, QString* error) {
     *error = "Embedded NUL characters cannot be written as text; a byte array takes binary data as a JSON array only while it shows numeric values."; return {};
   }
   // U+FFFD stands for bytes that were not UTF-8; writing it would replace them.
-  if (text.contains(QChar::ReplacementCharacter)) {
+  if (!text.isValidUtf16() || text.contains(QChar::ReplacementCharacter)) {
     *error = "The text holds bytes that are not UTF-8 (shown as \uFFFD); it cannot be written back exactly."; return {};
   }
   QStringList values;
@@ -333,7 +345,8 @@ QStringList parseWrite(const Snapshot& s, const QString& text, QString* error) {
     if (ca && s.capacity && quint64(bytes.size()) + 1 > s.capacity) {
       *error = QString("Text exceeds the %1-byte field.").arg(s.capacity - 1); return {};
     }
-    for (const char byte : bytes) values << QString::number(signedBytes ? int(byte) : int(quint8(byte)));
+    // Plain char is unsigned on some platforms. pvByte is always signed.
+    for (const unsigned char byte : bytes) values << QString::number(signedBytes && byte >= 128 ? int(byte) - 256 : int(byte));
     if (ca || s.name.endsWith('$') || values.isEmpty()) values << "0";
     return values;
   }
@@ -346,6 +359,10 @@ QStringList parseWrite(const Snapshot& s, const QString& text, QString* error) {
     for (const auto& v : doc.array()) {
       if (v.isString()) {
         if (v.toString().contains(QChar(0))) { *error = "Array text elements cannot contain embedded NUL characters."; return {}; }
+        // Escapes can introduce invalid text after the check on the JSON source.
+        if (!v.toString().isValidUtf16() || v.toString().contains(QChar::ReplacementCharacter)) {
+          *error = "Array text elements must be valid UTF-8 without replacement characters."; return {};
+        }
         values << v.toString();
       }
       else if (v.isDouble()) {

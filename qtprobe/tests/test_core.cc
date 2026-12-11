@@ -134,6 +134,12 @@ private slots:
     parseWrite(s, "[null]", &error); QVERIFY(!error.isEmpty());
     parseWrite(s, "1,2", &error); QVERIFY(!error.isEmpty());
   }
+  void invalidTimestampsAreNotWrapped() {
+    QVERIFY(epicsTimestamp(std::numeric_limits<qint64>::max(), 0).isEmpty());
+    QVERIFY(epicsTimestamp(std::numeric_limits<qint64>::min(), 0).isEmpty());
+    QVERIFY(epicsTimestamp(1, -1).isEmpty()); QVERIFY(epicsTimestamp(1, 1000000000).isEmpty());
+    QCOMPARE(epicsTimestamp(-1, 999999999), QString("1969-12-31T23:59:59.999999999Z"));
+  }
   void pvaUndefinedSeverityIsNamed() {
     Snapshot s; s.severity = 4;
     QCOMPARE(s.severityText(), QString("UNDEFINED")); QCOMPARE(s.json().value("severity").toString(), QString("UNDEFINED"));
@@ -153,6 +159,13 @@ private slots:
     parseWrite(b, QString("a") + QChar(0) + "b", &error); QVERIFY2(error.contains("only while it shows numeric values"), qPrintable(error));
     b.values = QStringList{"1", "0", "2"}; b.decodeBytes(); QVERIFY(!b.longString);
     QCOMPARE(parseWrite(b, "[1, 0, 2]", &error), (QStringList{"1", "0", "2"}));
+  }
+  void arrayTextMustRoundTripAsUtf8() {
+    Snapshot s; s.array = true; QString error;
+    for (const auto* json : {R"(["\ufffd"])", R"(["\ud800"])", R"(["\udfff"])"}) {
+      QVERIFY(parseWrite(s, json, &error).isEmpty()); QVERIFY(!error.isEmpty());
+    }
+    QCOMPARE(parseWrite(s, R"(["\ud83d\ude00"])", &error), QStringList{QString::fromUtf8("😀")});
   }
   void boundedHistoryAndStatistics() {
     History history(3); Snapshot s; s.connected = s.readable = s.hasValue = s.numeric = true;
@@ -270,6 +283,13 @@ private slots:
     for (auto& sample : const_cast<std::deque<Sample>&>(instant.samples)) sample.receivedMs = 5;
     QCOMPARE(instant.stateStatistics(s.choices, 5), QString("2 events    1 change"));
   }
+  void oldNumericValuesAreNotEnumStates() {
+    History history(10); Snapshot s; s.connected = s.readable = s.hasValue = s.numeric = true;
+    for (double n : {1.0, 2.5, 1e100}) { s.number = n; history.append(s); }
+    s.connected = false; history.append(s); s.connected = true;
+    s.choices = QStringList{"Low", "High"}; s.number = 0; history.append(s);
+    QVERIFY(history.stateStatistics(s.choices, QDateTime::currentMSecsSinceEpoch() + 1000).startsWith("1 event    0 changes"));
+  }
   void readOnlyCannotWrite() {
     Channel c(Address::parse("unused"), true);
     c.snapshot.connected = c.snapshot.writable = true;
@@ -291,6 +311,11 @@ private slots:
     // No line segment crosses the column containing the disconnected sample.
     previous = -1;
     for (int index : indices) { if (index < 0) { previous = -1; continue; } QVERIFY(!(previous >= 0 && previous < 5000 && index > 5000)); previous = index; }
+    // A break inside a single pixel must also separate that pixel's extrema.
+    values[5000] = 1; values[5049] = -100; values[5050] = std::numeric_limits<double>::quiet_NaN(); values[5051] = 100;
+    indices = plotEnvelope(values, 100);
+    QVERIFY(indices.contains(5049) && indices.contains(5051));
+    QCOMPARE(indices.value(indices.indexOf(5049) + 1), -1);
     QCOMPARE(plotEnvelope(QVector<double>{1, 2, 3}, 20), (QVector<int>{0, 1, 2}));
     QVERIFY(plotEnvelope(values, 0).isEmpty());
     QVERIFY(plotEnvelope({}, 10).isEmpty());

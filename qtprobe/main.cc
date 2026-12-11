@@ -142,6 +142,9 @@ int main(int argc, char** argv) {
       c->start(); channels.push_back(std::move(c));
     }
     deadline.start(int(options.timeout * 1000)); ready.start(100); app->exec();
+    auto reportError = [&report] {
+      QTextStream(stderr) << "Cannot write report: " << report.errorString() << '\n'; return 1;
+    };
     QJsonArray json;
     bool failed = false;
     for (const auto& c : channels) {
@@ -154,10 +157,16 @@ int main(int argc, char** argv) {
         QTextStream output(&report); output << s.name << '\n'; const auto fields = s.information();
         for (auto it = fields.cbegin(); it != fields.cend(); ++it) output << "  " << it.key() << ": " << it.value() << '\n';
         output << "  Value: " << s.valueText() << "\n\n";
+        output.flush();
+        if (output.status() != QTextStream::Ok) return reportError();
       }
     }
     // JSON is UTF-8 (RFC 8259); a Qt 5 text stream would re-encode it with the locale codec.
-    if (parser.isSet("json")) report.write(QJsonDocument(json).toJson());
+    if (parser.isSet("json")) {
+      const auto bytes = QJsonDocument(json).toJson();
+      if (report.write(bytes) != bytes.size()) return reportError();
+    }
+    if (!report.flush()) return reportError();
     return failed ? 1 : 0;
   }
   if (!explicitStyle) QApplication::setStyle("Fusion");
